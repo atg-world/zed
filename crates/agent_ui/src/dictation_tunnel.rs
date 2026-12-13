@@ -8,8 +8,9 @@
 //!       - words for the open chat: `{"token", "text"?, "backspace"?, "submit"?}`; they go into the message box of the open
 //!         agent thread (the window in front first, then any window). Nothing is ever typed into another window: no open
 //!         thread means `no-chat`.
-//!       - `{"token", "op": "chats"}`: every chat (not archived) with its project, status (`running`, `needs-you`, `idle`)
-//!         and last-updated time, newest first.
+//!       - `{"token", "op": "chats"}`: every chat (not archived) with its project, status (`running`, `needs-you`, `idle`) and
+//!         last-updated time, newest first; plus `active`, the id of the chat showing in the window in front (null when none), so a
+//!         phone follows the chat you click in Zed.
 //!       - `{"token", "op": "chat", "id", "limit"?}`: the last messages of one chat (user, assistant, tool) and its status.
 //!         A chat that is not loaded yet is loaded in the background; the answer is `loading` until it is ready.
 //!       - `{"token", "op": "say", "id", "text"?, "submit"?}`: words for one specific chat, not just the open one.
@@ -47,8 +48,9 @@ const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_BACKSPACE: usize = 200;
 const MAX_CHAT_ENTRIES: usize = 200;
-/// One message longer than this is cut (the phone shows a preview; the full text is in Zed).
-const MAX_ENTRY_CHARS: usize = 4_000;
+/// One message longer than this is cut (the full text is in Zed). It was 4,000, which cut a normal long answer in the middle of a
+/// sentence on the phone (12 Nov 2026); 30,000 is well above any answer read on a phone and still fits the whole-answer budget below.
+const MAX_ENTRY_CHARS: usize = 30_000;
 /// The whole answer stays well under the 200 KB the phone side accepts.
 const MAX_REPLY_CHARS: usize = 120_000;
 const MAX_CHATS: usize = 100;
@@ -227,7 +229,15 @@ fn start(cx: &mut App) -> anyhow::Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let port = listener.local_addr()?.port();
     let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
-    write_descriptor(&serde_json::json!({ "port": port, "token": token }).to_string())?;
+    // Two copies of Zed share one descriptor file: the later one overwrites the earlier one's port, and the PC then talks to it. Say so.
+    if let Ok(previous) = std::fs::read_to_string(descriptor_path()) {
+        let previous_pid = serde_json::from_str::<serde_json::Value>(&previous).ok().and_then(|v| v["pid"].as_u64());
+        if previous_pid != Some(u64::from(std::process::id())) {
+            log::warn!("[dictation] replacing a tunnel descriptor written by another Zed (pid {previous_pid:?}); this Zed is pid {}", std::process::id());
+        }
+    }
+    write_descriptor(&serde_json::json!({ "port": port, "token": token, "pid": std::process::id() }).to_string())?;
+    log::info!("[dictation] tunnel on 127.0.0.1:{port} (pid {}, descriptor {})", std::process::id(), descriptor_path().display());
 
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = async_channel::unbounded::<Pending>();
@@ -427,7 +437,48 @@ fn list_chats(cx: &mut App) -> serde_json::Value {
             })
         })
         .collect();
-    serde_json::json!({ "ok": true, "chats": chats })
+    chats_answer(chats, active_chat_id(cx))
+}
+
+/// The name to show for a chat: the one the sidebar shows (it includes a rename the person typed), else the thread's own title.
+/// The thread's own title is generated and a rename never changes it, so reading it alone shows the old name forever.
+fn chat_title(sidebar: Option<String>, thread_own: Option<String>) -> String {
+    sidebar
+        .filter(|title| !title.trim().is_empty())
+        .or(thread_own)
+        .unwrap_or_default()
+}
+
+/// The chat's name as the sidebar shows it (renames included), if the chat is in the sidebar's store.
+fn sidebar_title(id: &str, cx: &App) -> Option<String> {
+    let store = ThreadMetadataStore::try_global(cx)?;
+    let store = store.read(cx);
+    let found = store.entries().find(|m| m.thread_id.to_key_string() == id)?;
+    Some(found.display_title().to_string())
+}
+
+/// The answer to `chats`: the list, and which chat is showing in the agent panel of the window in front (null when none), so a
+/// phone can follow the chat the person just clicked in Zed.
+fn chats_answer(chats: Vec<serde_json::Value>, active: Option<String>) -> serde_json::Value {
+    serde_json::json!({ "ok": true, "chats": chats, "active": active })
+}
+
+/// The chat showing in the agent panel of the window in front (the one the person last clicked), if a chat is showing.
+fn active_chat_id(cx: &mut App) -> Option<String> {
+    for window in zed_windows(cx) {
+        let found = window
+            .update(cx, |multi_workspace, _window, cx| {
+                let panel = multi_workspace.workspace().read(cx).panel::<AgentPanel>(cx)?;
+                let id = panel.read(cx).active_thread_id(cx)?;
+                Some(id.to_key_string())
+            })
+            .ok()
+            .flatten();
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
 }
 
 /// Finds the chat in memory in any window, or starts loading it (answer `loading`) so the next ask finds it.
@@ -450,38 +501,79 @@ fn with_chat<R>(
     }
     // not in memory: ask the first agent panel to load it (without stealing focus), and tell the caller to ask again
     let Some(store) = ThreadMetadataStore::try_global(cx) else {
+        log::info!("[dictation] chat {id}: no chat store yet");
         return Err("no-chat");
     };
     let Some(metadata) = store.read(cx).entries().find(|m| m.thread_id.to_key_string() == id).cloned() else {
+        log::info!("[dictation] chat {id}: not in this Zed's chat list (another Zed, or deleted)");
         return Err("no-chat");
     };
+    // A chat belongs to the project (the folders) it was started in, and Zed saves the folders of whichever project a chat is loaded into
+    // over the chat's own (thread_metadata_store.rs). So a sleeping chat is loaded only into the workspace whose project IS the chat's
+    // folder. Loading it into "the first panel" moved chats to another project's group in the sidebar (ERP-2380). A chat that has no
+    // folder yet may go anywhere; a chat whose project is not open is refused (`project-closed`), never put somewhere else.
+    let wanted = folders_key(metadata.folder_paths());
+    if wanted.is_empty() {
+        log::info!("[dictation] chat {id}: has no folder in its saved settings; it will be loaded into the first agent panel");
+    }
+    let mut project_is_closed = false;
     for window in zed_windows(cx) {
-        let started = window.update(cx, |multi_workspace, window, cx| {
+        let outcome = window.update(cx, |multi_workspace, window, cx| {
+            let mut saw_panel = false;
             for workspace in multi_workspace.workspaces() {
-                if let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx) {
-                    let metadata = metadata.clone();
-                    panel.update(cx, |panel, cx| {
-                        panel.load_agent_thread(
-                            Agent::from(metadata.agent_id.clone()),
-                            metadata.thread_id,
-                            Some(metadata.worktree_paths.folder_path_list().clone()),
-                            metadata.title.clone(),
-                            false,
-                            AgentThreadSource::AgentPanel,
-                            window,
-                            cx,
-                        );
-                    });
-                    return true;
+                let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx) else { continue };
+                saw_panel = true;
+                let project_folders = folders_key(workspace.read(cx).project().read(cx).worktree_paths(cx).folder_path_list());
+                if !wanted.is_empty() && project_folders != wanted {
+                    continue;
                 }
+                log::info!("[dictation] chat {id}: loading into the panel of project [{project_folders}] (chat folder [{wanted}])");
+                let metadata = metadata.clone();
+                panel.update(cx, |panel, cx| {
+                    panel.load_agent_thread(
+                        Agent::from(metadata.agent_id.clone()),
+                        metadata.thread_id,
+                        Some(metadata.worktree_paths.folder_path_list().clone()),
+                        metadata.title.clone(),
+                        false,
+                        AgentThreadSource::AgentPanel,
+                        window,
+                        cx,
+                    );
+                });
+                return LoadOutcome::Started;
             }
-            false
+            if saw_panel { LoadOutcome::NoMatchingProject } else { LoadOutcome::NoPanel }
         });
-        if matches!(started, Ok(true)) {
-            return Err("loading");
+        match outcome {
+            Ok(LoadOutcome::Started) => return Err("loading"),
+            Ok(LoadOutcome::NoMatchingProject) => project_is_closed = true,
+            _ => {}
         }
     }
+    if project_is_closed {
+        log::warn!("[dictation] chat {id}: its project [{wanted}] is not open in any window, so it was not loaded (loading it elsewhere would move it)");
+        return Err("project-closed");
+    }
+    log::info!("[dictation] chat {id}: no agent panel open in any window to load it into");
     Err("no-chat")
+}
+
+enum LoadOutcome {
+    Started,
+    NoMatchingProject,
+    NoPanel,
+}
+
+/// The folders of a chat or a project as one comparable string: lower case, one kind of slash, no trailing separator, and sorted, so
+/// two projects holding the same folders added in a different order are the same project (as `PathList` equality also treats them).
+fn folders_key(paths: &workspace::PathList) -> String {
+    let mut folders: Vec<String> = paths
+        .ordered_paths()
+        .map(|path| path.display().to_string().replace('/', "\\").trim_end_matches('\\').to_lowercase())
+        .collect();
+    folders.sort();
+    folders.join(";")
 }
 
 fn read_chat(id: &str, limit: usize, cx: &mut App) -> serde_json::Value {
@@ -515,7 +607,7 @@ fn read_chat(id: &str, limit: usize, cx: &mut App) -> serde_json::Value {
         serde_json::json!({
             "ok": true,
             "id": id,
-            "title": cut(&thread.title().map(|t| t.to_string()).unwrap_or_default(), 200),
+            "title": cut(&chat_title(sidebar_title(id, cx), thread.title().map(|t| t.to_string())), 200),
             "status": status,
             "total": total,
             "entries": picked,
@@ -595,9 +687,47 @@ mod tests {
     }
 
     #[test]
+    fn a_renamed_chat_shows_its_new_name_not_the_generated_one() {
+        assert_eq!(chat_title(Some("Payroll fixes".into()), Some("Old generated title".into())), "Payroll fixes");
+        assert_eq!(chat_title(None, Some("Old generated title".into())), "Old generated title");
+        assert_eq!(chat_title(Some("  ".into()), Some("Old generated title".into())), "Old generated title");
+        assert_eq!(chat_title(None, None), "");
+    }
+
+    #[test]
+    fn the_chat_list_says_which_chat_is_in_front() {
+        let chats = vec![serde_json::json!({ "id": "a" }), serde_json::json!({ "id": "b" })];
+        let answer = chats_answer(chats.clone(), Some("b".into()));
+        assert_eq!(answer["ok"], true);
+        assert_eq!(answer["active"], "b");
+        assert_eq!(answer["chats"].as_array().map(|list| list.len()), Some(2));
+        assert!(chats_answer(chats, None)["active"].is_null(), "no chat showing: null, so a phone does not follow anything");
+    }
+
+    #[test]
+    fn folders_compare_without_case_slash_or_trailing_separator() {
+        let a = workspace::PathList::new(&[std::path::PathBuf::from("C:/Users/saura/Documents/vidya/")]);
+        let b = workspace::PathList::new(&[std::path::PathBuf::from("c:\\users\\saura\\documents\\vidya")]);
+        let other = workspace::PathList::new(&[std::path::PathBuf::from("C:\\Users\\saura\\Documents")]);
+        assert_eq!(folders_key(&a), folders_key(&b));
+        assert_ne!(folders_key(&a), folders_key(&other), "a parent folder is not the same project");
+        assert_eq!(folders_key(&workspace::PathList::default()), "");
+        let ab = workspace::PathList::new(&[std::path::PathBuf::from("C:\\a"), std::path::PathBuf::from("C:\\b")]);
+        let ba = workspace::PathList::new(&[std::path::PathBuf::from("C:\\b"), std::path::PathBuf::from("C:\\a")]);
+        assert_eq!(folders_key(&ab), folders_key(&ba), "the order the folders were added in does not matter");
+    }
+
+    #[test]
     fn long_text_is_cut_with_an_ellipsis() {
         assert_eq!(cut("short", 10), "short");
         assert_eq!(cut("abcdefghij", 4), "abcd…");
+    }
+
+    #[test]
+    fn a_long_but_normal_answer_reaches_the_phone_whole() {
+        // 12 Nov 2026: a ~6,000 character answer was cut mid-sentence at the old 4,000 limit.
+        let answer = "a".repeat(6_000);
+        assert_eq!(cut(&answer, MAX_ENTRY_CHARS), answer);
     }
 
     #[test]
