@@ -1,6 +1,6 @@
 //! A small viewer for HTML files (ATG, ERP-2147).
 //!
-//! Opening an `.html` / `.htm` file shows the rendered page in the pane where the file was opened, instead of its
+//! Off unless ZED_HTML_PREVIEW=1 is set (it hid Zed's menus and swallowed shortcuts). Then, opening an `.html` / `.htm` file shows the rendered page in the pane where the file was opened, instead of its
 //! text. The page is drawn by the system's WebView2. Nothing is started until a page is opened, and everything is
 //! released when its tab is closed, so the memory cost exists only while a page is open.
 //!
@@ -41,6 +41,11 @@ struct SourceRequested(HashSet<PathBuf>);
 impl Global for SourceRequested {}
 
 pub fn init(cx: &mut App) {
+    // Off unless asked for: a page that floats over the tab hides Zed's menus and swallows its shortcuts, so an
+    // .html file opens as text like any other file. ZED_HTML_PREVIEW=1 turns the rendered page back on.
+    if std::env::var("ZED_HTML_PREVIEW").map_or(true, |value| value != "1") {
+        return;
+    }
     cx.observe_new(|workspace: &mut Workspace, window, cx| {
         let Some(window) = window else {
             return;
