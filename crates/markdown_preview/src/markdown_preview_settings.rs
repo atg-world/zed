@@ -20,7 +20,7 @@ impl Settings for MarkdownPreviewSettings {
             None
         };
         Self {
-            open_markdown_files_in_preview: content.open_markdown_files_in_preview.unwrap_or(false),
+            open_markdown_files_in_preview: content.open_markdown_files_in_preview.unwrap_or(true),
             max_width,
         }
     }
