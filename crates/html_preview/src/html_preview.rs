@@ -1,6 +1,6 @@
 //! A small viewer for HTML files (ATG, ERP-2147).
 //!
-//! Off unless ZED_HTML_PREVIEW=1 is set (it hid Zed's menus and swallowed shortcuts). Then, opening an `.html` / `.htm` file shows the rendered page in the pane where the file was opened, instead of its
+//! Chosen by the "html_files" setting ("browser" default, "zed", "text"; see HtmlFilesMode). In "zed" mode, opening an `.html` / `.htm` file shows the rendered page in the pane where the file was opened, instead of its
 //! text. The page is drawn by the system's WebView2. Nothing is started until a page is opened, and everything is
 //! released when its tab is closed, so the memory cost exists only while a page is open.
 //!
@@ -41,11 +41,6 @@ struct SourceRequested(HashSet<PathBuf>);
 impl Global for SourceRequested {}
 
 pub fn init(cx: &mut App) {
-    // Off unless asked for: a page that floats over the tab hides Zed's menus and swallows its shortcuts, so an
-    // .html file opens as text like any other file. ZED_HTML_PREVIEW=1 turns the rendered page back on.
-    if std::env::var("ZED_HTML_PREVIEW").map_or(true, |value| value != "1") {
-        return;
-    }
     cx.observe_new(|workspace: &mut Workspace, window, cx| {
         let Some(window) = window else {
             return;
@@ -53,6 +48,30 @@ pub fn init(cx: &mut App) {
         HtmlPreviewView::register(workspace, window, cx);
     })
     .detach();
+}
+
+/// What opening an `.html` file does. Set `"html_files"` in settings.json (read on every open, no restart):
+/// `"browser"` (default) opens the page in the system's default browser and keeps the text tab in Zed,
+/// `"zed"` shows the page inside Zed (it floats over the tab and hides Zed's menus), `"text"` does nothing extra.
+#[derive(PartialEq)]
+enum HtmlFilesMode {
+    Browser,
+    Zed,
+    Text,
+}
+
+impl HtmlFilesMode {
+    fn from_settings_file() -> Self {
+        let mode = std::fs::read_to_string(paths::settings_file())
+            .ok()
+            .and_then(|text| serde_json_lenient::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|json| json.get("html_files")?.as_str().map(str::to_owned));
+        match mode.as_deref() {
+            Some("zed") => Self::Zed,
+            Some("text") => Self::Text,
+            _ => Self::Browser,
+        }
+    }
 }
 
 pub struct HtmlPreviewView {
@@ -104,6 +123,14 @@ impl HtmlPreviewView {
                 let Some(path) = Self::local_html_path(&editor, cx) else {
                     return;
                 };
+                match HtmlFilesMode::from_settings_file() {
+                    HtmlFilesMode::Text => return,
+                    HtmlFilesMode::Browser => {
+                        cx.open_with_system(&path);
+                        return;
+                    }
+                    HtmlFilesMode::Zed => {}
+                }
                 if cx.global_mut::<SourceRequested>().0.remove(&path) {
                     return;
                 }

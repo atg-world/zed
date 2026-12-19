@@ -8457,6 +8457,8 @@ dependencies = [
  "log",
  "paths",
  "project",
+ "serde_json",
+ "serde_json_lenient",
  "ui",
  "url",
  "windows 0.62.2",
