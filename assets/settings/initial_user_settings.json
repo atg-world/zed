@@ -1,17 +1,49 @@
-// Zed settings
-//
-// For information on how to configure Zed, see the Zed
-// documentation: https://zed.dev/docs/configuring-zed
-//
-// To see all of Zed's default settings without changing your
-// custom settings, run `zed: open default settings` from the
-// command palette (cmd-shift-p / ctrl-shift-p)
+// Zed settings: the team's starting point (the stripped-down, chat-first Zed), written to a new machine's settings.json on first start.
+// For information on how to configure Zed, see the Zed documentation: https://zed.dev/docs/configuring-zed
+// To see all of Zed's default settings without changing your custom settings, run `zed: open default settings` from the command palette.
 {
+  "window_title_format": "${projectName}${separator}${fileName}",
+  "disable_ai": false,
+  "cli_default_open_behavior": "existing_window",
+  "theme": { "mode": "dark", "light": "Gruvbox Light", "dark": "One Dark" },
+  "icon_theme": { "mode": "dark", "light": "Zed (Default)", "dark": "Zed (Default)" },
   "ui_font_size": 16,
   "buffer_font_size": 15,
-  "theme": {
-    "mode": "system",
-    "light": "One Light",
-    "dark": "One Dark",
-  },
+
+  "enable_language_server": false,
+  "show_completions_on_input": false,
+  "show_edit_predictions": false,
+  "edit_predictions": { "provider": "none" },
+  "inlay_hints": { "enabled": false },
+  "auto_install_extensions": {},
+
+  // Memory (ERP-2333): Zed keeps a record of every file in every open folder, about 300 MB per 100,000 files, and in folders
+  // that are not git projects nothing is skipped on its own. These are generated or downloaded folders nobody edits by hand.
+  // They disappear from the file tree and search (nothing is deleted). This list REPLACES Zed's default, so the default entries stay.
+  // To undo, delete this setting.
+  "file_scan_exclusions": [
+    "**/.git", "**/.svn", "**/.hg", "**/.jj", "**/CVS", "**/.DS_Store", "**/Thumbs.db", "**/.classpath", "**/.settings",
+    "**/node_modules", "**/target", "**/.next", "**/dist", "**/__pycache__", "**/.venv", "**/venv", "**/coverage"
+  ],
+
+  "telemetry": { "diagnostics": false, "metrics": false },
+  "auto_update": false,
+
+  "minimap": { "show": "never" },
+  "tab_bar": { "show": false },
+  "toolbar": { "breadcrumbs": false, "quick_actions": false, "selections_menu": false, "code_actions": false },
+  "gutter": { "line_numbers": false, "runnables": false, "bookmarks": false, "breakpoints": false, "folds": false },
+  "title_bar": { "show_branch_name": false, "show_onboarding_banner": false, "show_user_picture": false },
+  "status_bar": { "active_language_button": false, "cursor_position_button": false },
+  // Markdown files open as the rendered page, not as text (ERP-2147). Edit one with the "markdown: close and return to editor" command.
+  "markdown_preview": { "open_markdown_files_in_preview": true },
+  "collaboration_panel": { "button": false },
+  "git_panel": { "button": false },
+
+  // Built-in chat sleeper: idle chats beyond this many are unloaded and reload from disk when opened.
+  // Focus mode: thinking, code diffs and command output stay folded so the chat reads as plain English; click to open.
+  "agent": { "enabled": true, "button": true, "dock": "left", "max_idle_retained_threads": 1, "idle_thread_unload_minutes": 1440,
+             "thinking_display": "always_collapsed", "expand_edit_card": false, "expand_terminal_card": false,
+             "threads_sidebar": { "position": "left", "auto_open": true } },
+
 }
