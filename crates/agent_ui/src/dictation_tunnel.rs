@@ -13,6 +13,7 @@
 //!         phone follows the chat you click in Zed.
 //!       - `{"token", "op": "chat", "id", "limit"?}`: the last messages of one chat (user, assistant, tool) and its status.
 //!         A chat that is not loaded yet is loaded in the background; the answer is `loading` until it is ready.
+//!         If the chat's own project is not open in any window, that project is opened first (not focused), then the chat is loaded.
 //!       - `{"token", "op": "say", "id", "text"?, "submit"?}`: words for one specific chat, not just the open one.
 //!     This is how the phone shows the same list of chats the sidebar shows, and talks into any of them.
 //! Turning it off closes the listener and deletes the file, so a stale file simply means "off" to the client.
@@ -25,7 +26,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use acp_thread::{AgentThreadEntry, ThreadStatus};
-use gpui::{App, Context, Entity, Global, Window, WindowHandle, actions};
+use gpui::{App, Context, Entity, Global, TaskExt, Window, WindowHandle, actions};
 use serde::Deserialize;
 use workspace::{MultiWorkspace, Workspace};
 
@@ -552,11 +553,44 @@ fn with_chat<R>(
         }
     }
     if project_is_closed {
-        log::warn!("[dictation] chat {id}: its project [{wanted}] is not open in any window, so it was not loaded (loading it elsewhere would move it)");
+        // The chat's own project is not open (Zed was restarted, or its window was closed). Loading the chat into another project would move it
+        // (above), so the project is opened instead, in the front window and without taking focus; the next ask then finds it and loads the chat.
+        if open_project_once(metadata.folder_paths(), &wanted, cx) {
+            return Err("loading");
+        }
+        log::warn!("[dictation] chat {id}: its project [{wanted}] is not open in any window and could not be opened, so it was not loaded (loading it elsewhere would move it)");
         return Err("project-closed");
     }
     log::info!("[dictation] chat {id}: no agent panel open in any window to load it into");
     Err("no-chat")
+}
+
+/// Opens the folders of a chat's project (not focused), at most once a minute per folder set: the phone asks again every two seconds
+/// while the project loads, and one ask must not open one window group each. True while an opening is under way.
+fn open_project_once(folders: &workspace::PathList, key: &str, cx: &mut App) -> bool {
+    static OPENING: std::sync::Mutex<Vec<(String, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+    let Some(app_state) = workspace::AppState::try_global(cx) else {
+        return false;
+    };
+    let paths: Vec<std::path::PathBuf> = folders.ordered_paths().cloned().collect();
+    if paths.is_empty() {
+        return false;
+    }
+    let now = std::time::Instant::now();
+    let mut opening = OPENING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    opening.retain(|(_, at)| now.duration_since(*at) < Duration::from_secs(60));
+    if opening.iter().any(|(open_key, _)| open_key == key) {
+        return true;
+    }
+    opening.push((key.to_string(), now));
+    log::info!("[dictation] opening the chat's project [{key}] so the chat can load into it");
+    let options = workspace::OpenOptions {
+        visible: Some(workspace::OpenVisible::All),
+        focus: Some(false),
+        ..Default::default()
+    };
+    workspace::open_paths(&paths, app_state, options, cx).detach_and_log_err(cx);
+    true
 }
 
 enum LoadOutcome {
