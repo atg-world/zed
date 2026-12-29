@@ -530,11 +530,18 @@ fn with_chat<R>(
                 }
                 log::info!("[dictation] chat {id}: loading into the panel of project [{project_folders}] (chat folder [{wanted}])");
                 let metadata = metadata.clone();
+                // A chat with no saved folder would start its agent in an empty working directory and fail to launch ("Working directory cannot be
+                // empty", 29 Dec 2026), so it starts in the folders of the project it is being loaded into; any other chat keeps its own folders.
+                let work_dirs = if wanted.is_empty() {
+                    workspace.read(cx).project().read(cx).worktree_paths(cx).folder_path_list().clone()
+                } else {
+                    metadata.worktree_paths.folder_path_list().clone()
+                };
                 panel.update(cx, |panel, cx| {
                     panel.load_agent_thread(
                         Agent::from(metadata.agent_id.clone()),
                         metadata.thread_id,
-                        Some(metadata.worktree_paths.folder_path_list().clone()),
+                        Some(work_dirs),
                         metadata.title.clone(),
                         false,
                         AgentThreadSource::AgentPanel,
